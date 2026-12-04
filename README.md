@@ -15,6 +15,12 @@ time**. Press *Resume* and it picks up where it left off.
 
 - **Survives sudden shutdowns:** at most ~0.5 s is lost on a power cut.
 - **Glass interface:** real Windows blur behind the window, translucent tint, specular rim, pill buttons.
+- **Glass on Windows 11 too, even with Transparency effects off:** Windows 11 draws no blur at all
+  when *Settings → Personalization → Colors → Transparency effects* is off. In that case the app
+  copies the screen behind the window and blurs it itself, so it keeps the same look. To copy what's
+  behind it, the window has to be excluded from screen capture, so **in this mode the stopwatch
+  doesn't show up in screenshots, OBS, Discord streams and other recordings**. Turn Transparency
+  effects on and it switches back to the normal Windows blur (and shows up in captures again).
 - **Native window animations:** minimize, maximize and restore use the standard Windows 10 animations.
   Aero Snap and the system menu work too.
 - **Maximize:** the time scales up to fill the screen.
@@ -74,7 +80,8 @@ Windows runner, and the resulting `.exe` can be downloaded from the run's artifa
 
 ## Requirements
 
-- Windows 10 (version 1803 or later for the blur effect)
+- Windows 10 (version 1803 or later for the blur effect) or Windows 11
+- With Transparency effects off, the app-drawn glass needs Windows 10 version 2004 or later
 - .NET Framework 4.5+ (preinstalled on Windows 10)
 
 ## Privacy

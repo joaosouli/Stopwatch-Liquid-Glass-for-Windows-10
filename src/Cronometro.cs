@@ -15,6 +15,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
@@ -22,7 +23,7 @@ using Microsoft.Win32;
 [assembly: System.Reflection.AssemblyTitle("Stopwatch")]
 [assembly: System.Reflection.AssemblyProduct("Stopwatch Liquid Glass")]
 [assembly: System.Reflection.AssemblyCopyright("Copyright (c) 2026 João Vitor Souza Lisboa")]
-[assembly: System.Reflection.AssemblyVersion("1.4.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.0.0")]
 
 namespace CronometroGlass
 {
@@ -266,6 +267,9 @@ namespace CronometroGlass
         readonly DispatcherTimer uiTimer;
         readonly DispatcherTimer saveTimer;
         readonly DispatcherTimer disarmTimer;
+        readonly DispatcherTimer glassTimer;
+        readonly Image backdrop;
+        bool softGlass;
 
         bool resetArmed;
         bool startMaximized;
@@ -324,6 +328,7 @@ namespace CronometroGlass
             checkPt = Find<TextBlock>("CheckPt");
             checkEn = Find<TextBlock>("CheckEn");
             glassBody = Find<Border>("GlassBody");
+            backdrop = Find<Image>("Backdrop");
             sheen = Find<Border>("Sheen");
             rim = Find<Border>("Rim");
             root = Find<FrameworkElement>("Root");
@@ -358,6 +363,8 @@ namespace CronometroGlass
             disarmTimer.Tick += delegate { DisarmReset(); };
             settingsTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(600) };
             settingsTimer.Tick += delegate { settingsTimer.Stop(); SaveSettings(); };
+            glassTimer = new DispatcherTimer(DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(100) };
+            glassTimer.Tick += delegate { RefreshBackdrop(); };
 
             // Comandos de sistema (SC_MINIMIZE/SC_MAXIMIZE/SC_RESTORE): o Windows anima a janela como qualquer outra.
             startBtn.Click += delegate { Toggle(); };
@@ -406,9 +413,9 @@ namespace CronometroGlass
 
             // A janela inteira é "barra de título" (WindowChrome): arrastar, duplo clique para maximizar
             // e encaixe nas bordas da tela são do próprio Windows.
-            Window.SizeChanged += delegate { ApplyShape(); };
-            Window.StateChanged += delegate { ApplyShape(); UpdateChrome(); settingsTimer.Start(); };
-            Window.LocationChanged += delegate { settingsTimer.Stop(); settingsTimer.Start(); };
+            Window.SizeChanged += delegate { ApplyShape(); RefreshBackdrop(); };
+            Window.StateChanged += delegate { ApplyShape(); UpdateChrome(); settingsTimer.Start(); RefreshBackdrop(); };
+            Window.LocationChanged += delegate { settingsTimer.Stop(); settingsTimer.Start(); RefreshBackdrop(); };
             Window.PreviewKeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (renaming >= 0) return; // digitando o nome da camada
@@ -418,6 +425,7 @@ namespace CronometroGlass
             Window.SourceInitialized += delegate
             {
                 ApplyGlass();
+                UpdateGlassMode();
                 HwndSource.FromHwnd(new WindowInteropHelper(Window).Handle).AddHook(WndProc);
             };
             Window.Closing += delegate
@@ -576,6 +584,8 @@ namespace CronometroGlass
             // Clique no vidro (área de "barra de título" do WindowChrome) não chega como clique do WPF:
             // WM_NCLBUTTONDOWN / WM_NCRBUTTONDOWN confirmam o nome que está sendo digitado.
             if (msg == 0x00A1 || msg == 0x00A4) EndRename(true);
+            // WM_SETTINGCHANGE: "Efeitos de transparência" pode ter sido ligado/desligado.
+            if (msg == 0x001A) Window.Dispatcher.BeginInvoke(new Action(UpdateGlassMode), DispatcherPriority.Background);
             return IntPtr.Zero;
         }
 
@@ -916,9 +926,16 @@ namespace CronometroGlass
 
         void ApplyGlass()
         {
-            var hwnd = new WindowInteropHelper(Window).Handle;
+            SetAccent(3); // ACCENT_ENABLE_BLURBEHIND
+            ApplyShape();
+        }
 
-            var accent = new AccentPolicy { AccentState = 3 }; // ACCENT_ENABLE_BLURBEHIND
+        void SetAccent(int state)
+        {
+            var hwnd = new WindowInteropHelper(Window).Handle;
+            if (hwnd == IntPtr.Zero) return;
+
+            var accent = new AccentPolicy { AccentState = state };
             int size = Marshal.SizeOf(accent);
             IntPtr ptr = Marshal.AllocHGlobal(size);
             try
@@ -931,7 +948,263 @@ namespace CronometroGlass
             {
                 Marshal.FreeHGlobal(ptr);
             }
-            ApplyShape();
+        }
+
+        // ---------- Vidro desenhado pelo app ----------
+        // Com "Efeitos de transparência" desligado, o Windows 11 não desfoca nada atrás da janela.
+        // Nesse caso o próprio app copia a área da tela atrás da janela, desfoca e usa como fundo.
+        // Para a cópia não incluir a própria janela, ela é marcada com WDA_EXCLUDEFROMCAPTURE
+        // (efeito colateral: o cronômetro não aparece em prints e gravações enquanto este modo está ativo).
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct BITMAPINFOHEADER
+        {
+            public int biSize, biWidth, biHeight;
+            public short biPlanes, biBitCount;
+            public int biCompression, biSizeImage, biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant;
+        }
+
+        [DllImport("user32.dll")]
+        static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint affinity);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr GetDC(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        static extern int ReleaseDC(IntPtr hWnd, IntPtr dc);
+
+        [DllImport("gdi32.dll")]
+        static extern IntPtr CreateCompatibleDC(IntPtr dc);
+
+        [DllImport("gdi32.dll")]
+        static extern bool DeleteDC(IntPtr dc);
+
+        [DllImport("gdi32.dll")]
+        static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+
+        [DllImport("gdi32.dll")]
+        static extern bool DeleteObject(IntPtr obj);
+
+        [DllImport("gdi32.dll")]
+        static extern bool BitBlt(IntPtr dst, int x, int y, int w, int h, IntPtr src, int sx, int sy, uint rop);
+
+        [DllImport("gdi32.dll")]
+        static extern bool GdiFlush();
+
+        [DllImport("gdi32.dll")]
+        static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFOHEADER bi, uint usage, out IntPtr bits, IntPtr section, uint offset);
+
+        IntPtr capDC, capBmp, capOldBmp, capBits;
+        int capW, capH;
+        int[] capFull, blurA, blurB, blurLast;
+        WriteableBitmap backdropBmp;
+        DateTime lastBackdropChange;
+
+        static bool SystemTransparencyOn()
+        {
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+                {
+                    object v = k == null ? null : k.GetValue("EnableTransparency");
+                    return !(v is int) || (int)v != 0;
+                }
+            }
+            catch (Exception) { return true; }
+        }
+
+        void UpdateGlassMode()
+        {
+            var hwnd = new WindowInteropHelper(Window).Handle;
+            if (hwnd == IntPtr.Zero) return;
+            bool want = !SystemTransparencyOn();
+            if (want == softGlass) return;
+
+            // Sem a exclusão da captura a cópia da tela mostraria a própria janela; aí fica sem o modo.
+            if (want && !SetWindowDisplayAffinity(hwnd, 0x11 /* WDA_EXCLUDEFROMCAPTURE */)) return;
+            if (!want) SetWindowDisplayAffinity(hwnd, 0 /* WDA_NONE */);
+
+            softGlass = want;
+            // Com a transparência desligada o efeito do Windows vira uma moldura preta: desliga-o neste modo.
+            SetAccent(want ? 0 /* ACCENT_DISABLED */ : 3);
+            if (want)
+            {
+                backdrop.Visibility = Visibility.Visible;
+                RefreshBackdrop();
+                glassTimer.Start();
+            }
+            else
+            {
+                glassTimer.Stop();
+                backdrop.Visibility = Visibility.Collapsed;
+                backdrop.Source = null;
+                backdropBmp = null;
+                blurLast = null;
+                FreeCapture();
+            }
+        }
+
+        void FreeCapture()
+        {
+            if (capDC != IntPtr.Zero)
+            {
+                SelectObject(capDC, capOldBmp);
+                DeleteObject(capBmp);
+                DeleteDC(capDC);
+            }
+            capDC = capBmp = capOldBmp = capBits = IntPtr.Zero;
+            capW = capH = 0;
+            capFull = null;
+        }
+
+        void RefreshBackdrop()
+        {
+            if (!softGlass || !Window.IsVisible || Window.WindowState == WindowState.Minimized) return;
+            if (langPopup.IsOpen) return; // o menu ficaria "impresso" no fundo
+            var hwnd = new WindowInteropHelper(Window).Handle;
+            var source = PresentationSource.FromVisual(Window);
+            if (hwnd == IntPtr.Zero || source == null) return;
+
+            RECT wr;
+            if (!GetWindowRect(hwnd, out wr)) return;
+            var m = source.CompositionTarget.TransformToDevice;
+            int x = wr.Left + (int)Math.Round(root.Margin.Left * m.M11);
+            int y = wr.Top + (int)Math.Round(root.Margin.Top * m.M22);
+            int w = (int)Math.Round(root.ActualWidth * m.M11);
+            int h = (int)Math.Round(root.ActualHeight * m.M22);
+            if (w <= 0 || h <= 0) return;
+
+            if (w != capW || h != capH)
+            {
+                FreeCapture();
+                var bi = new BITMAPINFOHEADER
+                {
+                    biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER)),
+                    biWidth = w,
+                    biHeight = -h, // de cima para baixo
+                    biPlanes = 1,
+                    biBitCount = 32
+                };
+                IntPtr screenDC = GetDC(IntPtr.Zero);
+                capDC = CreateCompatibleDC(screenDC);
+                capBmp = CreateDIBSection(screenDC, ref bi, 0, out capBits, IntPtr.Zero, 0);
+                ReleaseDC(IntPtr.Zero, screenDC);
+                if (capBmp == IntPtr.Zero) { DeleteDC(capDC); capDC = IntPtr.Zero; return; }
+                capOldBmp = SelectObject(capDC, capBmp);
+                capW = w;
+                capH = h;
+                capFull = new int[w * h];
+            }
+
+            IntPtr screen = GetDC(IntPtr.Zero);
+            bool ok = BitBlt(capDC, 0, 0, w, h, screen, x, y, 0x00CC0020 /* SRCCOPY */);
+            ReleaseDC(IntPtr.Zero, screen);
+            if (!ok) return;
+            GdiFlush();
+            Marshal.Copy(capBits, capFull, 0, w * h);
+
+            // Reduz a imagem (média de blocos) e aplica 3 passadas de desfoque de caixa:
+            // fica próximo de um desfoque gaussiano largo, barato até com a janela maximizada.
+            int d = Math.Max(2, (int)Math.Round(6 * m.M11));
+            int sw = (w + d - 1) / d, sh = (h + d - 1) / d;
+            if (blurA == null || blurA.Length != sw * sh)
+            {
+                blurA = new int[sw * sh];
+                blurB = new int[sw * sh];
+            }
+            Downsample(capFull, w, h, d, blurA, sw, sh);
+            for (int pass = 0; pass < 3; pass++)
+            {
+                BoxBlur(blurA, blurB, sw, sh, 2, true);
+                BoxBlur(blurB, blurA, sw, sh, 2, false);
+            }
+
+            if (backdropBmp == null || backdropBmp.PixelWidth != sw || backdropBmp.PixelHeight != sh)
+            {
+                backdropBmp = new WriteableBitmap(sw, sh, 96, 96, PixelFormats.Bgr32, null);
+                backdrop.Source = backdropBmp;
+                blurLast = null;
+            }
+            // Atualiza ~10x/s enquanto o fundo muda e ~4x/s quando está parado (mais devagar se maximizada).
+            // Fundo parado: não redesenha nada (quase sem CPU).
+            bool big = w * h > 600000;
+            DateTime now = DateTime.UtcNow;
+            if (blurLast != null && blurLast.Length == blurA.Length && SameBlur(blurA, blurLast))
+            {
+                if ((now - lastBackdropChange).TotalSeconds > 1) SetGlassInterval(big ? 500 : 250);
+                return;
+            }
+            lastBackdropChange = now;
+            SetGlassInterval(big ? 200 : 100);
+            backdropBmp.WritePixels(new Int32Rect(0, 0, sw, sh), blurA, sw * 4, 0);
+            if (blurLast == null || blurLast.Length != blurA.Length) blurLast = new int[blurA.Length];
+            Array.Copy(blurA, blurLast, blurA.Length);
+        }
+
+        void SetGlassInterval(int ms)
+        {
+            if (glassTimer.Interval.TotalMilliseconds != ms) glassTimer.Interval = TimeSpan.FromMilliseconds(ms);
+        }
+
+        static bool SameBlur(int[] a, int[] b)
+        {
+            for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
+            return true;
+        }
+
+        static void Downsample(int[] src, int w, int h, int d, int[] dst, int sw, int sh)
+        {
+            for (int sy = 0; sy < sh; sy++)
+            {
+                int y0 = sy * d, y1 = Math.Min(h, y0 + d);
+                for (int sx = 0; sx < sw; sx++)
+                {
+                    int x0 = sx * d, x1 = Math.Min(w, x0 + d);
+                    int r = 0, g = 0, b = 0, n = 0;
+                    for (int y = y0; y < y1; y++)
+                    {
+                        int row = y * w;
+                        for (int x = x0; x < x1; x++)
+                        {
+                            int p = src[row + x];
+                            b += p & 255;
+                            g += (p >> 8) & 255;
+                            r += (p >> 16) & 255;
+                            n++;
+                        }
+                    }
+                    dst[sy * sw + sx] = (r / n << 16) | (g / n << 8) | (b / n);
+                }
+            }
+        }
+
+        // Média móvel numa direção, repetindo o pixel da borda.
+        static void BoxBlur(int[] src, int[] dst, int w, int h, int radius, bool horizontal)
+        {
+            int lines = horizontal ? h : w, len = horizontal ? w : h;
+            int step = horizontal ? 1 : w, lineStep = horizontal ? w : 1;
+            int span = radius * 2 + 1;
+            for (int line = 0; line < lines; line++)
+            {
+                int start = line * lineStep;
+                int r = 0, g = 0, b = 0;
+                for (int i = -radius; i <= radius; i++)
+                {
+                    int p = src[start + Math.Min(len - 1, Math.Max(0, i)) * step];
+                    b += p & 255;
+                    g += (p >> 8) & 255;
+                    r += (p >> 16) & 255;
+                }
+                for (int i = 0; i < len; i++)
+                {
+                    dst[start + i * step] = (r / span << 16) | (g / span << 8) | (b / span);
+                    int pOut = src[start + Math.Max(0, i - radius) * step];
+                    int pIn = src[start + Math.Min(len - 1, i + radius + 1) * step];
+                    b += (pIn & 255) - (pOut & 255);
+                    g += ((pIn >> 8) & 255) - ((pOut >> 8) & 255);
+                    r += ((pIn >> 16) & 255) - ((pOut >> 16) & 255);
+                }
+            }
         }
 
         // Cantos arredondados na janela normal, retos quando maximizada.
@@ -1183,6 +1456,9 @@ namespace CronometroGlass
   </Window.Resources>
 
   <Grid x:Name='Root' Background='Transparent'>
+    <!-- desfoque desenhado pelo próprio app quando a transparência do Windows está desligada -->
+    <Image x:Name='Backdrop' Stretch='Fill' Visibility='Collapsed' IsHitTestVisible='False'
+           RenderOptions.BitmapScalingMode='Linear'/>
     <!-- corpo de vidro: tinta escura translúcida sobre o desfoque do Windows -->
     <Border x:Name='GlassBody' CornerRadius='26'>
       <Border.Background>
